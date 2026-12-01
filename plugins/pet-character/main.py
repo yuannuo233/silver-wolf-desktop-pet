@@ -11,20 +11,21 @@ def _app_root():
         return Path(env)
     return Path(__file__).resolve().parent.parent.parent
 
-def _state_path():
+def _config_path():
+    # M6: 当前角色统一以主程序 config.json 的 character 键为准，不再用插件私有 character.json
     base = os.environ.get("APPDATA")
-    d = (Path(base) if base else Path.home() / ".config") / "SilverWolfPet" / "plugins" / "pet-character"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "character.json"
+    return (Path(base) if base else Path.home() / ".config") / "SilverWolfPet" / "config.json"
 
 def _current():
     try:
-        return json.loads(_state_path().read_text(encoding="utf-8")).get("id", "silver_wolf")
+        return json.loads(_config_path().read_text(encoding="utf-8")).get("character") or "silver_wolf"
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return "silver_wolf"
 
 def _set_current(cid):
-    _state_path().write_text(json.dumps({"id": cid}, ensure_ascii=False), encoding="utf-8")
+    # M6: 切换角色通过 intent_payload 交给宿主写 config；这里只更新调用处的返回值，
+    # 不再维护插件私有状态文件（宿主 reload_character 会写 config）。
+    return cid
 
 def _frames_count(folder):
     if not folder.is_dir(): return 0
@@ -64,8 +65,10 @@ def handle(msg):
     op = str(args.get("action") or "list").lower()
     chars = _list_chars()
     cur = _current()
+    # M7: 不再把单字「选」「用」当成切换指令；只在明确 action=switch 或句子以
+    # "切换/换成/换到" 开头时才切换，避免「有哪些角色可以用」被误判。
     wants_switch = (op in ("switch", "set", "切换", "换") or
-                    any(k in txt for k in ("切换", "换成", "换角色", "选", "用")))
+                    txt.lstrip().startswith(("切换", "换成", "换到")))
     if wants_switch:
         target = str(args.get("id") or args.get("name") or "").strip()
         if not target:

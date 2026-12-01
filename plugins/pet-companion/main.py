@@ -51,7 +51,10 @@ def handle(msg):
     s = _load()
     now = time.time()
 
-    if op in ("say", "碎碎念", "line"):
+    # H5: 宿主常把「说说话/碎碎念」也标成 op=next；这时按原文关键词出碎碎念
+    _say_text = str(args.get("text") or args.get("query") or msg.get("text") or "")
+    _wants_line = any(k in _say_text for k in ("说说话", "碎碎念", "说话", "陪我聊", "聊点"))
+    if op in ("say", "碎碎念", "line") or (op in ("next", "") and _wants_line):
         idx = random.randrange(len(LINES))
         if idx == s["last_line"] and len(LINES) > 1:
             idx = (idx + 1) % len(LINES)

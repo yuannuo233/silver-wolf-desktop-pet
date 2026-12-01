@@ -74,6 +74,13 @@ def handle(msg):
     if op in ("set", "刺激", "update"):
         raw = str(args.get("value") or args.get("emotion") or args.get("text") or "").strip()
         axis = TRIGGER.get(raw, raw if raw in AXES else None)
+        # H5: op=set 时宿主只给原文，没给明确情绪轴；从整句里找情绪词
+        if axis is None:
+            sentence = raw + " " + str(args.get("text") or msg.get("text") or "")
+            for word, ax in TRIGGER.items():
+                if word in sentence:
+                    axis, raw = ax, word
+                    break
         strength = int(args.get("strength") or 30)
         if not axis or axis not in AXES:
             return {"t": "reply", "ok": False, "error": f"未知情绪：{raw}。可用：{'、'.join(AXIS_CN.values())}"}

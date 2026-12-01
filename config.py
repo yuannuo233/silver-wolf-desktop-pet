@@ -39,14 +39,23 @@ DEFAULTS = {
 def load() -> dict:
     cfg = dict(DEFAULTS)
     try:
-        cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass  # first run / broken file -> fall back to defaults
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("config root is not an object")
+        cfg.update(data)
+    except FileNotFoundError:
+        pass  # first run -> defaults
+    except Exception:
+        # Broken, locked, or unreadable file: keep it for forensics, start clean.
+        try:
+            CONFIG_FILE.replace(CONFIG_FILE.with_suffix(".json.bak"))
+        except OSError:
+            pass
     return cfg
 
 
 def save(cfg: dict) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_FILE)

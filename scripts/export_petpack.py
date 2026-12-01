@@ -19,6 +19,19 @@ ROOT = Path(__file__).resolve().parent.parent
 STAND = ROOT / "assets" / "stand"
 SPEC = "pet-interop/1"
 
+
+def app_version() -> str:
+    """Read VERSION from app.py so the manifest never drifts from the app release."""
+    import re
+    try:
+        text = (ROOT / "app.py").read_text(encoding="utf-8")
+        m = re.search(r'^VERSION\s*=\s*["\']([^"\']+)["\']', text, re.M)
+        if m:
+            return m.group(1).lstrip("vV")
+    except OSError:
+        pass
+    return "0.6.35"
+
 # Project state name -> standard name from PROTOCOL.md section 4.
 ALIASES = {
     "typing": "type",
@@ -50,7 +63,7 @@ def build_manifest(src: dict) -> dict:
         "id": "silver-wolf",
         "name": "银狼",
         "name_en": "Silver Wolf",
-        "version": "0.6.17",
+        "version": app_version(),
         "author": "yuannuo233",
         "license": "MIT (code) / fan-art (assets)",
         "attribution": "《崩坏：星穹铁道》非官方粉丝作品，不含游戏拆包素材。"
@@ -112,10 +125,9 @@ def main() -> int:
     (out / "pack.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    for extra in ("DISCLAIMER.md",):
-        p = ROOT / extra
-        if p.exists():
-            shutil.copy2(p, out / "LICENSE.md")
+    lic = ROOT / "LICENSE"
+    if lic.exists():
+        shutil.copy2(lic, out / "LICENSE")
 
     total_states = len(manifest["states"])
     print("packed %d frames / %d states -> %s" % (copied, total_states, out))

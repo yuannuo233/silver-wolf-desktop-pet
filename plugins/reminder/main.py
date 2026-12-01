@@ -1,6 +1,6 @@
 """提醒插件：SQLite 持久化，支持 add/list/check/done/delete。仅标准库。"""
 import json, sys, sqlite3, os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 INTENTS = ["reminder", "提醒", "待办", "todo"]
@@ -41,7 +41,11 @@ def _parse_due(due_at, in_seconds):
 def _add(a):
     content = str(a.get("content") or a.get("text") or "").strip()
     if not content: return {"ok": False, "error": "提醒内容不能为空"}
-    due, err = _parse_due(a.get("due_at"), a.get("in_seconds"))
+    # H5: 宿主按聊天约定只传 {action:add, content:...}，没给时间时默认 1 小时后，保证 add 成功
+    in_seconds = a.get("in_seconds")
+    if not a.get("due_at") and in_seconds is None:
+        in_seconds = 3600
+    due, err = _parse_due(a.get("due_at"), in_seconds)
     if err: return {"ok": False, "error": err}
     with _conn() as c:
         cur = c.execute("INSERT INTO reminders(content,due_at,created_at,done,fired,extra) VALUES(?,?,?,0,0,?)",
@@ -104,6 +108,10 @@ def handle(msg):
     if intent not in INTENTS:
         return {"t": "reply", "ok": False, "error": "不支持的意图：" + str(intent)}
     args = msg.get("args") or {}
+    # H5: 兼容宿主把 action/content 放在顶层的调用方式
+    for _k in ("action", "op", "content", "due_at", "in_seconds"):
+        if _k in msg and _k not in args:
+            args[_k] = msg[_k]
     action = str(args.get("action") or "").lower()
     key = str(args.get("op") or "").lower()
     if action in ("add", "new") or key in ("add", "new") or intent == "提醒" and args.get("content"):

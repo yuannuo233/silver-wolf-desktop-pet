@@ -5,28 +5,31 @@ INTENTS = ["pet_action", "动作", "表演", "play", "animate"]
 
 # 动作表：id -> (中文名, 气泡台词, 默认时长毫秒, 是否循环)
 ACTIONS = {
-    "breathe": ("呼吸", "呼……吸……（她深呼吸了一下）", 4000, True),
+    # M4: 只保留 frames.json 里真实存在的动画状态（冷淡包只含 idle/turn_*/run_*）
     "idle": ("待机", "我就在这儿待着，别管我。", 3000, True),
-    "doze": ("打盹", "zzz……别吵，我眯一会儿。", 8000, False),
-    "cube": ("玩魔方", "这魔方被我三秒复原，信不信？", 6000, True),
-    "hotpot": ("吃火锅", "涮一片毛肚，七上八下——正好。", 7000, False),
-    "stretch": ("伸懒腰", "嗯——脖子好酸。", 3500, False),
+    "run_right": ("向右跑", "让开让开，她要冲了！", 2000, True),
+    "run_left": ("向左跑", "让开让开，她要冲了！", 2000, True),
+    "turn_right": ("向右转身", "嗯？你叫我？", 1200, False),
+    "turn_left": ("向左转身", "嗯？你叫我？", 1200, False),
     "wave": ("挥手", "嗨！干嘛叫我？", 2500, False),
-    "lollipop": ("吃棒棒糖", "草莓味的，要吗？不给你。", 5000, True),
+    "doze": ("打盹", "zzz……别吵，我眯一会儿。", 8000, False),
+    "stretch": ("伸懒腰", "嗯——脖子好酸。", 3500, False),
+    "lollipop": ("吃棒棒糖", "草莓味的，要吗？不给你。", 5000, False),
     "typing": ("敲键盘", "我在写一个很厉害的程序，别看。", 5000, True),
     "console": ("玩掌机", "这关我打了一百遍了，今天必过。", 8000, True),
-    "run_left": ("向左跑", "让开让开，她要冲了！", 2000, False),
-    "run_right": ("向右跑", "让开让开，她要冲了！", 2000, False),
-    "turn": ("转身", "嗯？你叫我？", 1200, False),
 }
 ALIAS = {
-    "呼吸": "breathe", "待机": "idle", "打盹": "doze", "睡觉": "doze",
-    "魔方": "cube", "玩魔方": "cube", "火锅": "hotpot", "吃火锅": "hotpot",
-    "伸懒腰": "stretch", "懒腰": "stretch", "挥手": "wave", "招呼": "wave",
+    # M4: 已删除的动画状态（cube/hotpot/breathe）仍保留别名，指向不在 ACTIONS 里的键，
+    # 这样"玩魔方"等会明确报「没这个动作」，不会静默回退成别的动作。
+    "玩魔方": "cube", "魔方": "cube", "吃火锅": "hotpot", "火锅": "hotpot",
+    "呼吸": "breathe",
+    "待机": "idle", "打盹": "doze", "打个盹": "doze", "睡觉": "doze",
+    "打个哈欠": "doze", "伸懒腰": "stretch", "伸个懒腰": "stretch", "懒腰": "stretch",
+    "挥手": "wave", "招手": "wave", "招呼": "wave", "你好": "wave",
     "棒棒糖": "lollipop", "糖": "lollipop", "打字": "typing", "敲键盘": "typing",
     "掌机": "console", "游戏": "console", "左跑": "run_left", "右跑": "run_right",
-    "转身": "turn", "打个盹": "doze", "伸个懒腰": "stretch", "打个哈欠": "doze",
-    "跑一下": "run_left", "招手": "wave", "你好": "wave",
+    "转身": "turn_right", "向右转身": "turn_right", "向左转身": "turn_left",
+    "跑一下": "run_left",
 }
 
 def handle(msg):

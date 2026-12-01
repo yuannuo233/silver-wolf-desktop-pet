@@ -44,9 +44,12 @@ def handle(msg):
     if emo:
         parts.append("她心情不错" if emo.get("energy", 50) >= 50 else "她有点累了")
 
-    rem = _read_json(_appdata() / "pet-character" / "character.json")
-    if rem.get("id"):
-        parts.append("当前角色：" + str(rem["id"]))
+    # M6: 当前角色统一读主程序 config.json 的 character 键
+    base = os.environ.get("APPDATA")
+    cfg_path = (Path(base) if base else Path.home() / ".config") / "SilverWolfPet" / "config.json"
+    conf = _read_json(cfg_path)
+    cid = conf.get("character") or "silver_wolf"
+    parts.append("当前角色：" + str(cid))
 
     todos = _reminders()
     if todos:
@@ -61,7 +64,7 @@ def handle(msg):
     text = "。".join(parts)
     return {"t": "reply", "ok": True, "text": text,
             "summary": {"time": now.isoformat(timespec="seconds"), "todos": todos,
-                        "emotion": emo.get("mood"), "character": rem.get("id")},
+                        "emotion": emo.get("mood"), "character": cid},
             "intent_payload": {"type": "dashboard", "brief": text}}
 
 if __name__ == "__main__":

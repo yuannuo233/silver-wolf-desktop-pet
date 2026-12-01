@@ -41,13 +41,13 @@ def handle(msg):
     base = _appdata() / "plugins"
     emo = _read(base / "pet-emotion" / "emotion.json")
     companion = _read(base / "pet-companion" / "companion.json")
-    char = _read(base / "pet-character" / "character.json")
+    # M6: 当前角色只读主程序 config.json，不再读插件私有 character.json
     conf = _safe_conf()
 
     moods = {"happy":"开心","angry":"生气","sad":"委屈","jealous":"吃醋","clingy":"黏人","tired":"疲惫","calm":"平静"}
     mood = conf.get("_mood") or emo.get("mood") or "calm"
     mood_cn = moods.get(mood, mood)
-    cid = char.get("id") or conf.get("character") or "silver_wolf"
+    cid = conf.get("character") or "silver_wolf"
     energy = emo.get("energy")
 
     bits = [f"当前角色 {cid}", f"心情{mood_cn}"]

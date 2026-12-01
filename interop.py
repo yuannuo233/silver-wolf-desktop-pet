@@ -24,6 +24,18 @@ def interop_dir() -> Path:
     return base / "interop"
 
 
+MAX_JSONL_BYTES = 4 * 1024 * 1024  # 4 MiB; keep the bridges from growing forever
+
+
+def _rotate_if_big(path: Path) -> None:
+    """Roll an oversized JSONL file to .bak so the bridge cannot grow without bound."""
+    try:
+        if path.exists() and path.stat().st_size > MAX_JSONL_BYTES:
+            path.replace(path.with_suffix(path.suffix + ".bak"))
+    except OSError:
+        pass
+
+
 class Interop:
     """Watches inbox.jsonl and forwards parsed events to the pet; writes outbox.jsonl."""
 
@@ -42,6 +54,8 @@ class Interop:
     def start(self):
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
+            _rotate_if_big(self.inbox)
+            _rotate_if_big(self.outbox)
             # Start at the end of the existing inbox: replaying stale events would make the
             # pet react to whatever happened before this launch.
             if self.inbox.exists():
@@ -80,12 +94,19 @@ class Interop:
             self._in_pos = 0
         if size == self._in_pos:
             return
-        with self.inbox.open("r", encoding="utf-8", errors="replace") as f:
+        with self.inbox.open("rb") as f:
             f.seek(self._in_pos)
             chunk = f.read()
-            self._in_pos = f.tell()
-        for line in chunk.splitlines():
-            line = line.strip()
+            # Count bytes, not text-mode tell() cookies: a multibyte char split across
+            # two polls gives the cookie a nonzero high byte and would replay old events.
+            # Only advance past complete lines so a half-written tail is retried, not lost.
+            cut = chunk.rfind(b"\n")
+            if cut < 0:
+                return
+            chunk = chunk[:cut + 1]
+            self._in_pos += len(chunk)
+        for raw in chunk.splitlines():
+            line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:

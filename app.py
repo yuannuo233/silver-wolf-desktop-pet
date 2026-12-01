@@ -5,6 +5,8 @@ mono accents. No default grey tkinter buttons and no big pale colour blocks.
 """
 
 import ctypes
+import sys
+import threading
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -16,7 +18,15 @@ from ui import C, F, Card, Pill, ThemeDots, label, rrect
 NAV = (("home", "主页", "◈"), ("chat", "聊天", "✧"),
        ("characters", "角色", "☰"), ("announce", "公告", "✉"),
        ("plugins", "插件", "⊞"), ("settings", "设置", "⚙"))
-VERSION = "v0.6.33"
+VERSION = "v0.6.35"
+
+
+def _log_error(where, exc):
+    """Best-effort diagnostic to stderr (pythonw may leave sys.stderr as None)."""
+    try:
+        print("[app] %s: %s" % (where, exc), file=sys.stderr)
+    except Exception:
+        pass
 
 
 def _force_foreground(hwnd):
@@ -203,7 +213,17 @@ class TitleBar(tk.Canvas):
             return
         px, py, wx, wy = self._press
         root = self.app.root
-        root.geometry(f"+{wx + (event.x_root - px)}+{wy + (event.y_root - py)}")
+        nx = wx + (event.x_root - px)
+        ny = wy + (event.y_root - py)
+        # Keep at least part of the window reachable: never drag the title bar
+        # above the screen top, and leave >=60px visible on every screen edge.
+        MARGIN = 60
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w = root.winfo_width()
+        ny = max(0, ny)
+        nx = min(max(nx, MARGIN - w), sw - MARGIN)
+        ny = min(ny, sh - MARGIN)
+        root.geometry(f"+{nx}+{ny}")
 
     def _on_release(self, _event):
         self._press = None
@@ -244,6 +264,12 @@ class ScrollablePage(tk.Frame):
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.bind("<MouseWheel>", self._on_wheel)
         self.body.bind("<MouseWheel>", self._on_wheel)
+        # Wheel events go to the widget under the pointer, and Tk only checks that
+        # widget's bindtags — a parent binding does not reach children such as
+        # entries and cards. Bind globally while the pointer is over this page, and
+        # always unbind on Leave so other pages and widgets are unaffected.
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
 
     def _on_scroll(self, first, last):
         """Show the scrollbar only when there is something to scroll.
@@ -291,6 +317,14 @@ class ScrollablePage(tk.Frame):
             self.canvas.itemconfig(self._win, width=max(1, w))
         except tk.TclError:
             pass
+
+    def _on_enter(self, _e=None):
+        """Pointer entered this page: make the wheel work over every child widget."""
+        self.bind_all("<MouseWheel>", self._on_wheel)
+
+    def _on_leave(self, _e=None):
+        """Pointer left: release the global binding so other pages keep working."""
+        self.unbind_all("<MouseWheel>")
 
     def _on_wheel(self, event):
         """Mouse wheel scrolling. step is platform-signed already."""
@@ -520,8 +554,8 @@ class MainApp:
 
         # overrideredirect windows do not take keyboard focus on click; without this the inputs cannot type.
         root.bind("<Button-1>", self._wake_focus, add="+")
-        root.bind("<FocusIn>", lambda _e: self._pet_on_top(False), add="+")
-        root.bind("<FocusOut>", lambda _e: self._pet_on_top(True), add="+")
+        root.bind("<FocusIn>", self._on_root_focus_in, add="+")
+        root.bind("<FocusOut>", self._on_root_focus_out, add="+")
 
         self._build_rail()
         self._build_content()
@@ -550,6 +584,10 @@ class MainApp:
             self.shell.configure(bg=C["edge"])
             self.bevel.configure(bg=C["edge_in"])
             self.inner.configure(bg=C["bg"])
+            self.grip.configure(bg=C["bg"])
+            self.grip.canvas.configure(bg=C["bg"])
+            for strip in self.edges:
+                strip.configure(bg=C["bg"])
         except (tk.TclError, AttributeError):
             pass
 
@@ -670,6 +708,31 @@ class MainApp:
 
     def _rebuild_ui(self):
         page_key = self.current_page
+        # The pages below are destroyed and rebuilt, so stash unsaved text first:
+        # the chat transcript and any half-filled settings form must survive a
+        # theme switch.
+        saved_chat = None
+        old_log = getattr(self, "chat_log", None)
+        if old_log is not None:
+            try:
+                saved_chat = old_log.get("1.0", "end")
+            except tk.TclError:
+                saved_chat = None
+        saved_settings = None
+        old_panel = getattr(self, "settings_panel", None)
+        if old_panel is not None:
+            try:
+                saved_settings = {
+                    "base_url": old_panel.url.get(),
+                    "api_key": old_panel.key.get(),
+                    "model": old_panel.model.get(),
+                    "prompt_text": old_panel.prompt.get("1.0", "end"),
+                    "check_updates": bool(old_panel.check_updates_var.get()),
+                }
+            except (tk.TclError, AttributeError):
+                saved_settings = None
+        self._restore_chat = saved_chat
+        self._restore_settings = saved_settings
         for w in (self.rail, self.sep, self.wrap):
             try:
                 w.destroy()
@@ -834,6 +897,20 @@ class MainApp:
                      font=F["mono_s"], fg=C["dim"])
         hint.pack(anchor="w", padx=28, pady=(14, 8))
 
+    @staticmethod
+    def _bind_wrap_to(reference, widget, pad=56):
+        """Keep a label's wraplength in sync with its container's real width."""
+        def update(_e=None):
+            try:
+                width = reference.winfo_width()
+                if width > 20:
+                    widget.configure(wraplength=max(40, width - pad))
+            except tk.TclError:
+                pass
+        reference.bind("<Configure>", update, add="+")
+        update()
+        return widget
+
     def _paint_hero(self, _e=None):
         c = self.hero
         c.delete("all")
@@ -841,7 +918,9 @@ class MainApp:
         h = 150
         rrect(c, 1, 1, w - 1, h - 1, 18, fill=C["card"], outline=C["line"])
         banner = self.images.get("banner")
-        if banner is not None:
+        # Below this width the banner would overlap the headline; hide it so the
+        # text keeps the whole card to itself.
+        if banner is not None and w >= 620:
             bx = w - 20
             c.create_image(bx, h // 2, image=banner, anchor="e", tags="bn")
             rrect(c, 1, 1, w - 1, h - 1, 18, outline=C["line"], fill="")
@@ -878,6 +957,7 @@ class MainApp:
                           "放进新的重启后在列表里就能看到。",
                     font=F["mono_s"], fg=C["dim"], wraplength=620, justify="left")
         tip.pack(anchor="w", padx=28, pady=(12, 12))
+        self._bind_wrap_to(page, tip, pad=56)
 
         self._refresh_characters()
 
@@ -1000,8 +1080,8 @@ class MainApp:
                 self._char_hint.configure(
                     text="已选中「%s」，重启程序后生效" % name, fg=C["acc"])
             self._refresh_characters()
-        except Exception:
-            pass
+        except Exception as e:
+            _log_error("_switch_character", e)
 
     # ---------- Plugins ----------
     def _build_plugins(self, page):
@@ -1022,6 +1102,7 @@ class MainApp:
             "点头像旁的「试一下」可以让她立刻演示一句。",
             font=F["mono_s"], fg=C["dim"], wraplength=640, justify="left")
         tip.pack(anchor="w", padx=28, pady=(12, 12))
+        self._bind_wrap_to(page, tip, pad=56)   # L7: wrap follows window width
 
         self._refresh_plugins()
 
@@ -1084,7 +1165,7 @@ class MainApp:
                                         % (len(items), len(enabled)))
 
     def _toggle_plugin(self, plugin_id, was_on):
-        """Persist the enabled list. Takes effect the next time the app starts."""
+        """Persist the enabled list. Takes effect immediately on the next chat/demo."""
         try:
             cfg = config.load()
             cur = list(cfg.get("plugins_enabled", []))
@@ -1100,32 +1181,55 @@ class MainApp:
             self._refresh_plugins()
             if getattr(self, "_plugin_hint", None) is not None:
                 self._plugin_hint.configure(
-                    text="已%s插件，重启程序后生效" % word, fg=C["acc"])
-        except Exception:
-            pass
+                    text="已%s，现在就能用" % word, fg=C["acc"])
+        except Exception as e:
+            _log_error("_toggle_plugin", e)
 
     def _demo_plugin(self, plugin):
         """Run a plugin right now and show its answer in the pet's bubble.
 
         Uses the first intent the plugin declares, with no arguments — enough to prove
         the wiring works. The real chat integration passes whatever the user asked.
+        The plugin call runs in a background thread so a slow plugin never freezes the
+        UI; the answer is marshalled back to the Tk thread with root.after(0, ...).
         """
         try:
             import plugins_engine as PE
             intents = plugin.get("intents") or []
             if not intents:
                 return
-            result = PE.ask(plugin, intents[0], {})
-            text = result.get("text") or result.get("error") or "插件没有返回内容"
-            if self.pet is not None:
-                payload = result.get("intent_payload")
-                if isinstance(payload, dict) and hasattr(self.pet, "_apply_plugin_payload"):
-                    self.pet._apply_plugin_payload(payload)
-                self.pet.show_bubble(text, 8000)
-            if getattr(self, "_plugin_hint", None) is not None:
-                self._plugin_hint.configure(text="试了一下「%s」" % plugin.get("name", ""),
-                                            fg=C["acc"])
-        except Exception:
+            threading.Thread(target=self._demo_plugin_worker,
+                             args=(PE, plugin, intents[0]), daemon=True).start()
+        except Exception as e:
+            _log_error("_demo_plugin", e)
+
+    def _demo_plugin_worker(self, PE, plugin, intent):
+        """Background worker: ask the plugin, then hand the answer to the Tk thread."""
+        try:
+            result = PE.ask(plugin, intent, {})
+        except Exception as e:
+            _log_error("_demo_plugin_worker", e)
+            result = {"error": "插件调用失败：%s" % str(e)[:80]}
+        if not isinstance(result, dict):
+            result = {"error": "插件没有返回有效内容"}
+        text = result.get("text") or result.get("error") or "插件没有返回内容"
+
+        def finish():
+            try:
+                if self.pet is not None:
+                    payload = result.get("intent_payload")
+                    if isinstance(payload, dict) and hasattr(self.pet, "_apply_plugin_payload"):
+                        self.pet._apply_plugin_payload(payload)
+                    self.pet.show_bubble(text, 8000)
+                if getattr(self, "_plugin_hint", None) is not None:
+                    self._plugin_hint.configure(
+                        text="试了一下「%s」" % plugin.get("name", ""), fg=C["acc"])
+            except Exception as e:
+                _log_error("_demo_plugin finish", e)
+
+        try:
+            self.root.after(0, finish)
+        except tk.TclError:
             pass
 
     # ---------- Announcements ----------
@@ -1145,6 +1249,7 @@ class MainApp:
         tip = label(page, "公告写在程序目录的「公告.md」里，改完重启就能看到。",
                     font=F["mono_s"], fg=C["dim"], wraplength=620, justify="left")
         tip.pack(anchor="w", padx=28, pady=(12, 12))
+        self._bind_wrap_to(page, tip, pad=56)
 
         self._refresh_announce()
 
@@ -1231,9 +1336,11 @@ class MainApp:
                     label(lines_box, item["text"], font=F["sec"], fg=C["txt"],
                           bg=C["card"], anchor="w").pack(fill="x", pady=(6, 2))
                 else:
-                    label(lines_box, "· " + item["text"], font=F["small"], fg=C["sub"],
-                          bg=C["card"], wraplength=700, justify="left",
-                          anchor="w").pack(fill="x", pady=1)
+                    ln = label(lines_box, "· " + item["text"], font=F["small"], fg=C["sub"],
+                               bg=C["card"], wraplength=700, justify="left",
+                               anchor="w")
+                    ln.pack(fill="x", pady=1)
+                    self._bind_wrap_to(lines_box, ln, pad=4)
 
         if expanded:
             lines_box.pack(fill="x", padx=(12, 12), pady=(6, 10))
@@ -1284,7 +1391,14 @@ class MainApp:
         self.chat_log.tag_configure("user", foreground=C["mint"],
                                     font=("Microsoft YaHei UI", 10, "bold"))
         self.chat_log.tag_configure("msg", foreground=C["txt"], lmargin1=14, lmargin2=14)
-        self._append_log("wolf", "银狼", "（她抬眼看了你一眼）有事？说。")
+        restored = getattr(self, "_restore_chat", None)
+        if restored:
+            self.chat_log.configure(state="normal")
+            self.chat_log.insert("end", restored)
+            self.chat_log.see("end")
+            self.chat_log.configure(state="disabled")
+        else:
+            self._append_log("wolf", "银狼", "（她抬眼看了你一眼）有事？说。")
 
         row = tk.Frame(page, bg=C["bg"])
         row.pack(fill="x", padx=28, pady=16)
@@ -1326,13 +1440,27 @@ class MainApp:
     def _build_settings(self, page):
         card = Card(page, radius=16, pad=10)
         card.pack(fill="x", padx=28, pady=(16, 16))
-        self.settings_panel = settings_ui.SettingsPanel(card.body, None)
+        self.settings_panel = settings_ui.SettingsPanel(
+            card.body, None, on_saved=self._refresh_status)
         self.settings_panel.pack(fill="x")
+        saved = getattr(self, "_restore_settings", None)
+        if saved is not None:
+            panel = self.settings_panel
+            panel.url.delete(0, "end")
+            panel.url.insert(0, saved["base_url"])
+            panel.key.delete(0, "end")
+            panel.key.insert(0, saved["api_key"])
+            panel.model.delete(0, "end")
+            panel.model.insert(0, saved["model"])
+            panel.prompt.delete("1.0", "end")
+            panel.prompt.insert("1.0", saved["prompt_text"])
+            panel.check_updates_var.set(saved["check_updates"])
 
     def attach_pet(self, pet):
         self.pet = pet
         pet.on_chat_event = self.on_chat_event
         pet.on_open_main = self._open_main
+        pet.on_settings_saved = self._refresh_status
         if self.settings_panel is not None:
             self.settings_panel.pet = pet
         self._refresh_status()
@@ -1377,6 +1505,16 @@ class MainApp:
             except tk.TclError:
                 pass
         self._pet_on_top(False)
+
+    def _on_root_focus_in(self, event):
+        # Child widgets inherit the root's bindtags; only the root itself means the
+        # main window actually gained focus. Ignore focus moves between controls.
+        if event.widget is self.root:
+            self._pet_on_top(False)
+
+    def _on_root_focus_out(self, event):
+        if event.widget is self.root:
+            self._pet_on_top(True)
 
     def _pet_on_top(self, on):
         """While the main window is in front, drop the pet to the normal layer so it stays clear."""

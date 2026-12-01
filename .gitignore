@@ -2,7 +2,8 @@
 __pycache__/
 *.pyc
 
-# 编辑器个人配置（不上传；.vscode 里的 launch/settings 是项目共享配置，要上传）
+# 编辑器个人配置（不上传）
+# .vscode 里的 launch/settings 是项目共享配置，要上传
 .idea/
 
 # 虚拟环境（不上传）

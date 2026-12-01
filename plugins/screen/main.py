@@ -82,9 +82,13 @@ def handle(msg):
     if intent not in INTENTS:
         return {"t": "reply", "ok": False, "error": "不支持的意图：" + str(intent)}
     args = msg.get("args") or {}
+    # H5: 兼容宿主把 ocr/lang 放在顶层的调用方式
+    for _k in ("ocr", "lang", "out_dir", "filename"):
+        if _k in msg and _k not in args:
+            args[_k] = msg[_k]
     out_dir = args.get("out_dir")
-    if intent in ("ocr", "屏幕") or args.get("ocr"):
-        r = _ocr(args.get("lang") or "eng", out_dir)
+    if intent in ("ocr", "屏幕") or args.get("ocr") or msg.get("ocr"):
+        r = _ocr(args.get("lang") or "chi_sim+eng", out_dir)  # M15: 默认同时认中文和英文
     else:
         r = _capture(out_dir, args.get("filename"))
     if not r.get("ok"):

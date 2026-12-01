@@ -25,6 +25,7 @@ class VersionTupleTest(unittest.TestCase):
     def test_extra_tail(self):
         # 数字尾巴取前 4 段；beta1 这类尾巴里的数字也会被抓进来（实现如此，锁死行为）
         self.assertEqual(version_tuple("v1.2.3.4.5"), (1, 2, 3, 4))
+        # 预发布标签语义：beta1 的数字被当成第四段版本，测试版会被判为比正式版新。
         self.assertEqual(version_tuple("v0.6.19-beta1"), (0, 6, 19, 1))
         self.assertEqual(version_tuple("v0.6.30.1"), (0, 6, 30, 1))
 

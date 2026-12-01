@@ -26,7 +26,7 @@ import config
 import lines
 from ui import C
 
-FEEDBACK_EMAIL = "dafeiyutanchi@qq.com"   # 意见反馈邮箱 / where users send opinions
+FEEDBACK_EMAIL = "dafeiyutanchi@qq.com"   # where users send opinions
 
 KEY_COLOR = "magenta"
 IDLE_AMPLITUDE = 3
@@ -88,6 +88,13 @@ def _foreground_exe():
     """Return (foreground exe name, lowercased, pid). ("", 0) when unavailable."""
     try:
         u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        # Handles are pointer-sized; without restype ctypes truncates them on x64.
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD, ctypes.c_wchar_p,
+            ctypes.POINTER(wintypes.DWORD)]
         hwnd = u32.GetForegroundWindow()
         if not hwnd:
             return "", 0
@@ -135,6 +142,8 @@ _u32 = ctypes.windll.user32
 _u32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                 wintypes.WPARAM, ctypes.c_void_p]
 _u32.CallNextHookEx.restype = ctypes.c_ssize_t
+_u32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+_u32.UnhookWindowsHookEx.restype = wintypes.BOOL
 
 
 def _install_key_hook() -> bool:
@@ -157,6 +166,20 @@ def _install_key_hook() -> bool:
         return True
     except Exception:
         return False
+
+
+def _uninstall_key_hook() -> bool:
+    """Detach the low-level keyboard hook when "follow me" is switched off."""
+    handle = _key_hook[0]
+    if handle is None:
+        return True
+    try:
+        ok = _u32.UnhookWindowsHookEx(handle)
+    except Exception:
+        ok = False
+    _key_hook[0] = None
+    _key_hook[1] = None
+    return bool(ok)
 
 
 def _key_idle_seconds():
@@ -192,6 +215,7 @@ class SilverWolfPet:
         self.history = []
         self.on_chat_event = None     # callback(role, text) -> main chat page log
         self.on_open_main = None      # callback() -> raise the main window
+        self.on_settings_saved = None # callback() -> refresh main window status chip
         self.on_theme_request = None  # callback(name) -> interop asked for a theme switch
         self.interop = None           # L3 bridge (interop.py), set by main()
         self._host_activity = False   # True while an interop host owns the activity state
@@ -208,8 +232,6 @@ class SilverWolfPet:
         self.anim_idx = 0
         self.anim_size = None
         self._drag_job = None
-        self._last_drag_x = None
-        self._dir_acc = 0            # accumulated drag direction, prevents left/right jitter.
         self._cur_photo = None       # the image on screen; skip the redraw when unchanged.
         self._anim_gen = 0           # bumped on character swap; stale ticks retire themselves
         self.anim_once = set()       # states that play once then return to idle (actions, turns).
@@ -221,7 +243,8 @@ class SilverWolfPet:
         self._goto_target = None     # drop point she runs to at her own speed.
         self._goto_job = None
         self._goto_t = 0.0
-        self._tick_t0 = time.monotonic()   # 上一帧动画开始的时刻（算补偿延迟用）
+        self._bob_job = None             # single-frame floating timer
+        self._action_stop_job = None     # auto-return timer for looping actions
 
         # --- the pet lives in its own frameless Toplevel window ---
         self.win = tk.Toplevel(owner)
@@ -236,12 +259,6 @@ class SilverWolfPet:
         self._load_sprite(int(self.settings.get("size_height", 200)))
 
         # v0.4: load the multi-frame animation from frames.json, fall back to single-frame floating.
-        self.anim_state = "idle"
-        self.anim_idx = 0
-        self.anim = None
-        self.anim_size = None
-        self._drag_job = None
-        self._last_drag_x = None
         self._load_anim()
         if self.anim:
             self.width, self.canvas_h = self.anim_size
@@ -256,6 +273,7 @@ class SilverWolfPet:
         self._start_animation()
         _install_key_hook()               # only used to detect typing; degrades silently if it fails.
         self.win.after(ACTIVITY_MS, self._watch_activity)
+        self.win.after(60000, self._poll_reminders)   # H6: due reminders need a ticker
         self.win.after(600, lambda: self.show_bubble(lines.GREETING, AI_BUBBLE_MS))
 
     # ---------- sprite & size ----------
@@ -273,7 +291,20 @@ class SilverWolfPet:
             img.save(buf, "PNG")
             self.photo = tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
         else:
-            photo = tk.PhotoImage(file=self.base_path)
+            try:
+                photo = tk.PhotoImage(file=self.base_path)
+            except tk.TclError:
+                # L6: the Pillow path has _open_fallback; PhotoImage needs one too.
+                root = Path(__file__).resolve().parent
+                photo = None
+                for name in ("assets/silver_wolf_hd.png", "assets/silver_wolf.png"):
+                    try:
+                        photo = tk.PhotoImage(file=str(root / name))
+                        break
+                    except tk.TclError:
+                        continue
+                if photo is None:
+                    photo = tk.PhotoImage(width=1, height=1)
             ratio = target_height / photo.height()
             if ratio <= 0.6:
                 self.photo = photo.subsample(2)
@@ -322,7 +353,7 @@ class SilverWolfPet:
         return Image.new("RGBA", (1, 1), (0, 0, 0, 0))
 
     def reload_character(self, character_id: str):
-        """Swap the sprite set at runtime.
+        """Swap the sprite set at runtime, rolling back cleanly on failure.
 
         Switching used to require a restart, which read as "the button does nothing":
         the config was saved but the window kept the old frames. Reloading the animation
@@ -336,6 +367,10 @@ class SilverWolfPet:
         spec = characters.get(character_id)
         if not spec:
             return False
+        old_character, old_name, old_stand = self.character, self.char_name, self._stand_dir
+        old_anim, old_state, old_idx, old_size = (
+            self.anim, self.anim_state, self.anim_idx, self.anim_size)
+        old_cfg_char = config.load().get("character", "")
         self.character = spec
         self.char_name = spec.get("name") or "银狼"
         stand = spec.get("stand")
@@ -344,7 +379,7 @@ class SilverWolfPet:
         cfg["character"] = character_id
         config.save(cfg)
         self.settings = config.load()
-        # Retire the running tick chain.
+        self._action_live = False          # M12: never strand activity detection after a swap
         self._anim_gen = getattr(self, "_anim_gen", 0) + 1
         self.anim = None
         self.anim_state = "idle"
@@ -353,8 +388,26 @@ class SilverWolfPet:
         self._cur_photo = None
         self._pending_run = None
         self._turning = False
+        self._cancel_bob()                  # M11: single-frame floating must stop first
+        if getattr(self, "_action_stop_job", None) is not None:
+            try:
+                self.win.after_cancel(self._action_stop_job)
+            except tk.TclError:
+                pass
+            self._action_stop_job = None
         self._load_anim()
         if self.anim is None:
+            # H4: a broken pack must not leave her frozen or transparent. Restore the
+            # previous character (and its config entry) and keep the old animation.
+            self.character, self.char_name, self._stand_dir = old_character, old_name, old_stand
+            self.anim, self.anim_state = old_anim, old_state
+            self.anim_idx, self.anim_size = old_idx, old_size
+            rollback = config.load()
+            rollback["character"] = old_cfg_char
+            config.save(rollback)
+            self.settings = config.load()
+            self._start_animation()
+            self._rebuild_action_menu()
             return False
         self.width, self.canvas_h = self.anim_size
         self.canvas.configure(width=self.width, height=self.canvas_h)
@@ -368,12 +421,15 @@ class SilverWolfPet:
         self._cur_photo = seq[0][0]
         x, y = self.win.winfo_x(), self.win.winfo_y()
         self.win.geometry(f"{self.width}x{self.canvas_h}+{x}+{y}")
+        self._rebuild_action_menu()        # M8: cold pack has no wave/doze/...
         self._schedule_next(seq[0][1])
         return True
 
     def set_size(self, target_height: int):
-        self.settings["size_height"] = target_height
-        config.save(self.settings)
+        cfg = config.load()
+        cfg["size_height"] = target_height
+        config.save(cfg)
+        self.settings = cfg
         if self.anim is not None:
             self._load_anim()   # rescale the frame animation for the new size.
             self.width, self.canvas_h = self.anim_size
@@ -429,6 +485,10 @@ class SilverWolfPet:
                     states[state] = seq
                     if not sdef.get("loop", True):
                         once.add(state)
+            # L1: a third-party pack without idle would make set_anim_state("idle")
+            # raise KeyError and kill the animation chain. Reuse its first state.
+            if states and "idle" not in states:
+                states["idle"] = states[next(iter(states))]
             self.anim = states or None
             self.anim_once = once
             self.anim_size = target
@@ -459,6 +519,7 @@ class SilverWolfPet:
         # another state (right-click action etc.) took over -> drop the auto-run, no zombie target.
         if self.anim_state not in ("run_right", "run_left", "turn_right", "turn_left"):
             self._goto_target = None
+            self._goto_job = None
             return
         now = time.monotonic()
         dt = min(MAX_STEP_S, now - self._goto_t)
@@ -474,6 +535,7 @@ class SilverWolfPet:
         if dist <= max(step, 2):
             self.win.geometry(f"+{tgt[0]}+{tgt[1]}")
             self._goto_target = None
+            self._goto_job = None
             if not self.dragged:
                 # Only settle to idle when the drag is over. Doing it mid-chase made her
                 # flicker idle -> turn -> run on every small mouse move.
@@ -496,8 +558,13 @@ class SilverWolfPet:
         new_y = round(y + dy / dist * step)
         self.win.geometry(f"+{new_x}+{new_y}")
         self._face_travel(new_x - old_x, new_y - y)
+        if self.bubble.winfo_viewable():   # L8: keep the bubble above her while she runs
+            self._place_bubble()
 
     def _start_goto(self, x, y):
+        # M13: keep the drop point on screen; a fast drag must not park her outside.
+        x = min(max(x, 0), max(0, self.win.winfo_screenwidth() - self.width))
+        y = min(max(y, 0), max(0, self.win.winfo_screenheight() - self.canvas_h))
         if not self.anim:                 # no-Pillow fallback: snap straight to the point.
             self.win.geometry(f"+{x}+{y}")
             return
@@ -622,10 +689,31 @@ class SilverWolfPet:
         # Register that a one-shot is running so _apply_activity does not steal it on the next
         # poll. _tick_anim clears this when the sequence finishes.
         self._action_live = state in self.anim_once
+        if getattr(self, "_action_stop_job", None) is not None:
+            try:
+                self.win.after_cancel(self._action_stop_job)
+            except tk.TclError:
+                pass
+            self._action_stop_job = None
+        if not self._action_live:
+            # Looping states (run_*, typing, console) have no natural end:
+            # stop them after their authored length, no treading in place.
+            total = sum(ms for _photo, ms in self.anim[state])
+            self._action_stop_job = self.win.after(
+                max(200, total), lambda s=state: self._stop_loop_action(s))
         self._notify_state(state)
+
+    def _stop_loop_action(self, state):
+        self._action_stop_job = None
+        if self.anim_state == state:
+            self._pending_run = None
+            self._turning = False
+            self.set_anim_state("idle")
+            self._action_live = False
 
     def _start_animation(self):
         if self.anim:
+            self._cancel_bob()
             self._tick_anim()
         else:
             self._bob()
@@ -692,8 +780,20 @@ class SilverWolfPet:
             pass                      # window destroyed
 
     def show(self):
-        """Re-summon the pet (after 'hide')."""
+        """Re-summon the pet (after 'hide'), back on screen if needed."""
         self.win.deiconify()
+        self.ensure_on_screen()
+
+    def ensure_on_screen(self):
+        """Clamp the pet window back into the display (M13)."""
+        try:
+            x, y = self.win.winfo_x(), self.win.winfo_y()
+            sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+            x = min(max(x, 0), max(0, sw - self.width))
+            y = min(max(y, 0), max(0, sh - self.canvas_h))
+            self.win.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
 
     def set_on_top(self, on):
         """Lower the pet while the main window is in front so it never covers the chat log."""
@@ -719,6 +819,39 @@ class SilverWolfPet:
             self.win.after(ACTIVITY_MS, self._watch_activity)
         except tk.TclError:
             pass                       # window destroyed, stop polling.
+
+    def _poll_reminders(self):
+        """Once a minute, ask an enabled reminder plugin for due items (H6)."""
+        try:
+            import plugins_engine as PE
+            enabled = set(config.load().get("plugins_enabled", []))
+            for p in PE.list_plugins():
+                if p.get("id") != "reminder" or p.get("id") not in enabled \
+                        or not p.get("available"):
+                    continue
+
+                def worker(plugin=p):
+                    try:
+                        res = PE.ask(plugin, "reminder", {"action": "check"})
+                    except Exception:
+                        res = None
+
+                    def show(r=res):
+                        if r and r.get("ok"):
+                            for item in (r.get("due_reminders") or []):
+                                self.show_bubble(str(item), 8000)
+                    try:
+                        self.win.after(0, show)
+                    except tk.TclError:
+                        pass
+
+                threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            pass
+        try:
+            self.win.after(60000, self._poll_reminders)
+        except tk.TclError:
+            pass
 
     def _apply_activity(self):
         if not self.anim or not self.settings.get("follow_activity", True):
@@ -750,12 +883,14 @@ class SilverWolfPet:
 
     def _toggle_follow(self):
         on = bool(self._follow_var.get())
-        self.settings["follow_activity"] = on
-        try:
-            config.save(self.settings)
-        except Exception:
-            pass
-        if not on:
+        cfg = config.load()
+        cfg["follow_activity"] = on
+        config.save(cfg)
+        self.settings = cfg
+        if on:
+            _install_key_hook()
+        else:
+            _uninstall_key_hook()   # H3: really detach the hook, not just stop using it.
             self._act_state = None
             if self.anim_state in ("typing", "console"):
                 self.set_anim_state("idle")
@@ -773,7 +908,7 @@ class SilverWolfPet:
             "· 它只记下「你最后一次按键盘是什么时候」\n"
             "· 不记录你按了哪个键，也不记录你打的字\n"
             "· 你在打字，她就装作在敲键盘；你在玩游戏，她就掏掌机\n\n"
-            "· 关掉这个功能后，键盘监听器不会再工作\n"
+            "· 关掉这个功能后，键盘监听器会被卸载、不再工作\n"
             "· 如果不放心，也可以直接在这里关掉：右键银狼 → 跟着我做事"
         )
         try:
@@ -812,10 +947,6 @@ class SilverWolfPet:
             event.y_root - self.win.winfo_y(),
         )
         self.dragged = False
-        # Clear the previous drag direction on every press, otherwise dragged left then press-drag
-        # right starts by judging the opposite direction — a visible jitter at the start.
-        self._last_drag_x = None
-        self._dir_acc = 0
 
     def _on_drag(self, event):
         # Safety net: if a Motion event no longer carries the left-button bit, the release was lost
@@ -837,8 +968,6 @@ class SilverWolfPet:
                          event.y_root - self.drag_offset[1])
 
     def _on_release(self, event):
-        self._last_drag_x = None
-        self._dir_acc = 0
         if self.dragged:
             # Release = settle exactly on the drop point, at her own speed (the shared animation
             # clock keeps stepping until she arrives), then idle. `dragged` must be cleared
@@ -892,14 +1021,29 @@ class SilverWolfPet:
         self.bubble_label.pack()
         self.bubble.withdraw()
 
+    def _place_bubble(self):
+        """Keep the bubble over her head while she runs; flip below near the top."""
+        try:
+            # A withdrawn bubble reports width 1; prefer the requested size until mapped.
+            w = self.bubble_label.winfo_reqwidth()
+            h = self.bubble_label.winfo_reqheight()
+            if self.bubble_label.winfo_width() > 2:
+                w = self.bubble_label.winfo_width()
+            if self.bubble_label.winfo_height() > 2:
+                h = self.bubble_label.winfo_height()
+            px, py = self.win.winfo_x(), self.win.winfo_y()
+            x = px + (self.width - w) // 2
+            y = py - h - 8
+            if y < 0:
+                y = py + self.canvas_h + 8
+            self.bubble.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        except tk.TclError:
+            pass
+
     def show_bubble(self, text: str, duration: int = BUBBLE_MS):
         self.bubble_label.configure(text=text)
         self.bubble.update_idletasks()
-        w = self.bubble_label.winfo_reqwidth()
-        h = self.bubble_label.winfo_reqheight()
-        x = self.win.winfo_x() + (self.width - w) // 2
-        y = self.win.winfo_y() - h - 8
-        self.bubble.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self._place_bubble()
         self.bubble.deiconify()
         if self.bubble_job is not None:
             self.win.after_cancel(self.bubble_job)
@@ -948,7 +1092,7 @@ class SilverWolfPet:
                 self.chat_win = None
 
         win = tk.Toplevel(self.win)
-        win.title("和银狼聊天")
+        win.title("和%s聊天" % self.char_name)
         win.overrideredirect(True)          # kill the ugly native title bar
         win.attributes("-topmost", True)
         win.configure(
@@ -958,7 +1102,7 @@ class SilverWolfPet:
 
         header = tk.Frame(win, bg=C["rail"])
         header.pack(fill="x")
-        tk.Label(header, text="和银狼聊天", bg=C["rail"], fg=C["acc"],
+        tk.Label(header, text="和%s聊天" % self.char_name, bg=C["rail"], fg=C["acc"],
                  font=FONT_SMALL).pack(side="left", padx=10, pady=6)
         close = tk.Label(header, text="✕", bg=C["rail"], fg=C["dim"],
                          font=FONT_SMALL, cursor="hand2")
@@ -1004,42 +1148,89 @@ class SilverWolfPet:
 
     # ---------- plugin dispatch ----------
 
-    def _try_plugin(self, text):
-        """If an enabled plugin matches this message, run it and return its answer.
+    def _plugin_args(self, pid, text):
+        """Best-effort argument extraction for the few parameterised intents (H5)."""
+        args = {"text": text}
+        if pid == "reminder" and "提醒" in text:
+            content = ""
+            for mark in ("提醒我", "提醒"):
+                if mark in text:
+                    content = text.split(mark, 1)[1].strip(" ，,。.!")
+                    break
+            if content:
+                args["action"] = "add"
+                args["content"] = content
+            else:
+                args["action"] = "list"
+        elif pid == "pet-emotion":
+            if any(w in text for w in ("难过", "伤心", "不开心", "沮丧", "烦")):
+                args["op"] = "set"
+                args["mood"] = "sad"
+            elif any(w in text for w in ("开心", "高兴", "快乐", "心情好")):
+                args["op"] = "set"
+                args["mood"] = "happy"
+        elif pid == "pet-companion" and any(
+                w in text for w in ("碎碎念", "说说话", "陪陪我", "聊聊天")):
+            args["op"] = "next"
+        elif pid == "screen" and any(w in text for w in ("识别", "ocr", "文字", "读屏")):
+            args["ocr"] = True
+        elif pid == "clock":
+            for city, zone in (("东京", "Asia/Tokyo"), ("伦敦", "Europe/London"),
+                               ("纽约", "America/New_York"), ("巴黎", "Europe/Paris"),
+                               ("首尔", "Asia/Seoul"), ("悉尼", "Australia/Sydney")):
+                if city in text:
+                    args["timezone"] = zone
+                    break
+        return args
 
-        Trigger words come from the plugin's "keywords" field (its intents are the
-        fallback). The user's whole message is passed on so the plugin can pick the
-        concrete action / city / etc. Any intent_payload returned is applied here so a
-        plugin can drive the pet (animation, character switch), not just talk.
-        Returns the answer string, or None to let the normal AI chat handle it.
+    def _try_plugin(self, text, callback):
+        """Run a matching plugin off the UI thread; call back with its answer.
+
+        callback(answer): a string means a plugin handled the message; None means no
+        enabled plugin matched and chat falls through to the AI.
         """
+        threading.Thread(target=self._plugin_worker, args=(text, callback), daemon=True).start()
+
+    def _plugin_worker(self, text, callback):
+        result = None
+        plugin = None
         try:
             import plugins_engine as PE
             enabled = set(config.load().get("plugins_enabled", []))
-            if not enabled:
-                return None
-            for p in PE.list_plugins():
-                pid = p.get("id", "")
-                if pid not in enabled or not p.get("available"):
-                    continue
-                words = p.get("keywords") or [w for w in (p.get("intents") or [])
-                                              if isinstance(w, str)]
-                if not words or not any(str(w) in text for w in words):
-                    continue
-                intents = p.get("intents") or []
-                if not intents:
-                    continue
-                result = PE.ask(p, intents[0], {"text": text})
-                if result.get("ok"):
-                    payload = result.get("intent_payload")
-                    if isinstance(payload, dict):
-                        self._apply_plugin_payload(payload)
-                    return str(result.get("text") or "")
-                return "插件「%s」没成功：%s" % (p.get("name", pid),
-                                              result.get("error", "未知原因"))
+            if enabled:
+                for p in PE.list_plugins():
+                    pid = p.get("id", "")
+                    if pid not in enabled or not p.get("available"):
+                        continue
+                    words = p.get("keywords") or [w for w in (p.get("intents") or [])
+                                                  if isinstance(w, str)]
+                    if not words or not any(str(w) in text for w in words):
+                        continue
+                    intents = p.get("intents") or []
+                    if not intents:
+                        continue
+                    plugin = p
+                    result = PE.ask(p, intents[0], self._plugin_args(pid, text))
+                    break
         except Exception:
-            return None
-        return None
+            result = None
+        try:
+            self.win.after(0, lambda: self._plugin_done(text, plugin, result, callback))
+        except tk.TclError:
+            pass
+
+    def _plugin_done(self, text, plugin, result, callback):
+        if not result:
+            callback(None)
+            return
+        if not result.get("ok"):
+            name = plugin.get("name", plugin.get("id", "插件")) if plugin else "插件"
+            callback("插件「%s」没成功：%s" % (name, result.get("error", "未知原因")))
+            return
+        payload = result.get("intent_payload")
+        if isinstance(payload, dict):
+            self._apply_plugin_payload(payload)
+        callback(str(result.get("text") or ""))
 
     def _apply_plugin_payload(self, payload):
         """Apply a plugin's intent payload on the UI thread: animation / character.
@@ -1063,11 +1254,13 @@ class SilverWolfPet:
         text = (text or "").strip()
         if not text:
             return
-        # Plugins first: this is what makes them actually useful in conversation.
-        plugin_answer = self._try_plugin(text)
-        if plugin_answer is not None:
-            self._emit("user", text)
-            self._finish_turn(plugin_answer)
+        self._emit("user", text)
+        # Plugins first, but off the UI thread: a slow plugin must not freeze the window.
+        self._try_plugin(text, lambda answer: self._after_plugin(text, answer))
+
+    def _after_plugin(self, text, answer):
+        if answer is not None:
+            self._finish_turn(answer)
             return
         cfg = config.load()
         if not cfg["base_url"] or not cfg["model"]:
@@ -1076,7 +1269,6 @@ class SilverWolfPet:
             self._emit("assistant", msg)
             return
         self.show_bubble("嗯……等我想一下。", AI_BUBBLE_MS)
-        self._emit("user", text)
         threading.Thread(target=self._chat_worker, args=(text, cfg), daemon=True).start()
 
     def _chat_worker(self, text, cfg):
@@ -1086,6 +1278,12 @@ class SilverWolfPet:
                 cfg["prompt_text"], text, history=self.history,
             )
         except ai_client.AIError as e:
+            message = "出错了：" + str(e)[:100]
+            self.win.after(0, lambda: self._finish_turn(message))
+            return
+        except Exception as e:
+            # H8: a null/array content or any other surprise must still produce
+            # a visible answer instead of killing the thread in silence.
             message = "出错了：" + str(e)[:100]
             self.win.after(0, lambda: self._finish_turn(message))
             return
@@ -1121,17 +1319,36 @@ class SilverWolfPet:
                 return
             except tk.TclError:
                 self.settings_win = None
-        self.settings_win = settings.SettingsWindow(self.owner, self)
+        self.settings_win = settings.SettingsWindow(
+            self.owner, self, on_saved=self.on_settings_saved)
 
     def _open_main(self):
         if self.on_open_main is not None:
             self.on_open_main()
 
+    def _rebuild_action_menu(self):
+        """M8: only list actions the current character actually has frames for."""
+        menu = getattr(self, "_act_menu", None)
+        if menu is None:
+            return
+        try:
+            menu.delete(0, "end")
+        except tk.TclError:
+            return
+        for key, label in ACTIONS:
+            if self.anim and key in self.anim:
+                menu.add_command(label=label, command=lambda k=key: self.play_action(k))
+        try:
+            self.menu.entryconfigure(1, label="和%s聊天" % self.char_name)
+        except (tk.TclError, AttributeError, IndexError):
+            pass
+
     def _make_menu(self):
         self.menu = tk.Menu(self.win, tearoff=0)
         self.menu.add_command(label="打开主界面", command=self._open_main)
-        self.menu.add_command(label="和银狼聊天", command=self.open_chat)
+        self.menu.add_command(label="和%s聊天" % self.char_name, command=self.open_chat)
         act_menu = tk.Menu(self.menu, tearoff=0)
+        self._act_menu = act_menu
         for key, label in ACTIONS:
             act_menu.add_command(label=label, command=lambda k=key: self.play_action(k))
         self.menu.add_cascade(label="动作", menu=act_menu)
@@ -1166,7 +1383,20 @@ class SilverWolfPet:
         self.bob_phase += 0.12
         y = self.canvas_h // 2 + IDLE_AMPLITUDE * math.sin(self.bob_phase)
         self.canvas.coords(self.sprite, self.width // 2, y)
-        self.win.after(IDLE_SPEED_MS, self._bob)
+        try:
+            self._bob_job = self.win.after(IDLE_SPEED_MS, self._bob)
+        except tk.TclError:
+            pass
+
+    def _cancel_bob(self):
+        """Stop single-frame floating before the frame animation chain takes over."""
+        job = getattr(self, "_bob_job", None)
+        if job is not None:
+            try:
+                self.win.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._bob_job = None
 
     # ---------- window placement ----------
 

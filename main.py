@@ -319,8 +319,6 @@ def show_terms_once(root) -> None:
         cfg = config.load()
         if cfg.get("terms_seen"):
             return
-        cfg["terms_seen"] = True
-        config.save(cfg)
     except Exception:
         return
     try:
@@ -348,6 +346,51 @@ def show_terms_once(root) -> None:
         w, h = win.winfo_reqwidth(), win.winfo_reqheight()
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"+{(sw - w) // 2}+{(sh - h) // 3}")
+        # Mark as seen only after the notice actually rendered.
+        try:
+            cfg["terms_seen"] = True
+            config.save(cfg)
+        except Exception:
+            pass
+    except tk.TclError:
+        pass
+
+
+def show_slowdown_notice(root) -> None:
+    """Show a one-time heads-up that update cadence may slow down."""
+    try:
+        cfg = config.load()
+        if cfg.get("slowdown_notice_seen"):
+            return
+    except Exception:
+        return
+    try:
+        win = tk.Toplevel(root)
+        win.title("说明")
+        win.configure(bg=ui.C["card"])
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        body = (
+            "由于一些不可抗拒的因素，后续更新速度可能会放缓，\n"
+            "还请大家多多理解。软件仍会继续维护。\n"
+        )
+        tk.Label(win, text=body, bg=ui.C["card"], fg=ui.C["txt"],
+                 font=("Microsoft YaHei UI", 10), justify="left",
+                 padx=22, pady=18).pack()
+        tk.Button(win, text="我知道了", width=14, relief="flat",
+                  bg=ui.C["acc"], fg=ui.C["on_acc"],
+                  font=("Microsoft YaHei UI", 10),
+                  command=win.destroy).pack(pady=(0, 18))
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"+{(sw - w) // 2}+{(sh - h) // 3}")
+        # Mark as seen only after the notice actually rendered.
+        try:
+            cfg["slowdown_notice_seen"] = True
+            config.save(cfg)
+        except Exception:
+            pass
     except tk.TclError:
         pass
 
@@ -382,12 +425,13 @@ def check_updates_on_start(root, pet, version):
     except Exception:
         return
 
-    def done(info):
+    def done(result):
         # Hop back to the Tk thread before touching widgets.
-        root.after(0, lambda: _on_result(info))
+        root.after(0, lambda: _on_result(result))
 
-    def _on_result(info):
+    def _on_result(result):
         try:
+            info = result[0] if isinstance(result, tuple) else result
             if not info:
                 return                      # offline, blocked, or already current: stay quiet
             cfg2 = config.load()
@@ -459,6 +503,7 @@ def main() -> None:
 
     root.after(700, warn_missing_pillow)
     root.after(900, lambda: show_terms_once(root))
+    root.after(1800, lambda: show_slowdown_notice(root))
     # Give the startup animation a moment first; the check itself runs off-thread.
     root.after(2500, lambda: check_updates_on_start(root, pet, APP_VERSION))
 

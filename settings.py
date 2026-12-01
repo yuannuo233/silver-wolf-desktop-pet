@@ -28,9 +28,10 @@ PROVIDERS = [
 class SettingsPanel(tk.Frame):
     """The whole settings form, embeddable in the main window settings page."""
 
-    def __init__(self, master, pet):
+    def __init__(self, master, pet, on_saved=None):
         super().__init__(master, bg=C["card"])
         self.pet = pet
+        self.on_saved = on_saved
         self.cfg = config.load()
         self.check_updates_var = tk.BooleanVar(value=bool(self.cfg.get("check_updates", True)))
         self._build()
@@ -78,8 +79,6 @@ class SettingsPanel(tk.Frame):
 
         # Character switching lives on its own page (nav "角色") — it needs a list with
         # per-character state, which does not fit a one-line button row here.
-        self._chosen_character = self.cfg.get("character", "")
-
         self._section("PERSONA", "三档人设，点一下填进去，之后随便改")
         row = tk.Frame(self, bg=C["card"])
         row.pack(fill="x", padx=18, pady=(0, 7))
@@ -104,6 +103,7 @@ class SettingsPanel(tk.Frame):
         self.status = label(bottom, "", font=F["small"], fg=C["dim"], bg=C["card"], wraplength=300,
                             justify="left")
         self.status.pack(side="left", padx=6)
+        self.bind("<Configure>", self._on_width, add="+")
 
         # Update-check switch. On by default: publishing a Release only notifies watchers, so
         # the app has to look for itself or nobody who merely downloaded the zip ever hears
@@ -126,7 +126,20 @@ class SettingsPanel(tk.Frame):
             "本程序仅限桌面装饰与娱乐用途。使用、修改或再分发本程序的行为由实施者自行"
             "承担全部责任，与原作者无关；详见仓库 TERMS.md 与 DISCLAIMER.md。",
             font=F["small"], fg=C["dim"], bg=C["card"], wraplength=520, justify="left")
+        self.notice = notice                       # L7: wrap follows window width
         notice.pack(fill="x", padx=18, pady=(0, 14))
+
+    def _on_width(self, event):
+        """L7: keep long status/notice text wrapping inside a narrow window."""
+        w = max(160, event.width - 40)
+        try:
+            self.status.configure(wraplength=w)
+        except tk.TclError:
+            pass
+        try:
+            self.notice.configure(wraplength=w)
+        except (tk.TclError, AttributeError):
+            pass
 
     def _dark_combo_style(self):
         style = ttk.Style(self)
@@ -176,12 +189,18 @@ class SettingsPanel(tk.Frame):
     def _apply_preset(self, _event=None):
         for name, url, model in PROVIDERS:
             if name == self.provider.get():
-                self.url.delete(0, "end")
-                self.url.insert(0, url)
+                if url:
+                    self.url.delete(0, "end")
+                    self.url.insert(0, url)
+                    self.status.configure(text=f"已填 {name} 的默认地址", fg=C["dim"])
+                else:
+                    # L10: "Custom" must not wipe an address the user typed.
+                    self.status.configure(text="自定义：请自己填地址和模型名", fg=C["dim"])
+                # Always clear the model first: presets with no model (e.g. Doubao)
+                # must not inherit the previous vendor's deepseek-chat.
+                self.model.delete(0, "end")
                 if model:
-                    self.model.delete(0, "end")
                     self.model.insert(0, model)
-                self.status.configure(text=f"已填 {name} 的默认地址", fg=C["dim"])
                 break
 
     def _load_prompt(self, name):
@@ -190,15 +209,12 @@ class SettingsPanel(tk.Frame):
         self.status.configure(text=f"已填入{name}，可继续编辑", fg=C["dim"])
 
     def _collect(self) -> dict:
-        size = 200
-        if self.pet is not None:
-            size = self.pet.settings.get("size_height", 200)
-        else:
-            size = self.cfg.get("size_height", 200)
-        # Start from the stored config and override only the fields this panel owns.
-        # Returning a fresh dict (the old behaviour) silently wiped every other key — theme,
-        # follow_activity, terms_seen, the update-dismissal tag — the moment the user hit Save.
-        out = dict(self.cfg)
+        # H1: read the LATEST config here — self.cfg is a snapshot taken when the
+        # panel was built. Writing that snapshot back silently reverted anything
+        # changed elsewhere since (plugins, character, terms/update flags).
+        latest = config.load()
+        size = latest.get("size_height", 200)
+        out = latest
         out.update({
             "base_url": self.url.get().strip(),
             "api_key": self.key.get().strip(),
@@ -206,8 +222,8 @@ class SettingsPanel(tk.Frame):
             "prompt_text": self.prompt.get("1.0", "end").strip() or prompts.PROMPTS["平衡版"],
             "size_height": size,
             "check_updates": bool(self.check_updates_var.get()),
-            "character": getattr(self, "_chosen_character", out.get("character", "")),
         })
+        # character / plugins_enabled / terms_seen ... stay exactly as they are.
         return out
 
     def _save(self):
@@ -216,6 +232,13 @@ class SettingsPanel(tk.Frame):
         if self.pet is not None:
             self.pet.settings = self.cfg
         self.status.configure(text="已保存", fg=C["mint"])
+        # The status chip reads config only when the home page opens. Refresh it here
+        # so saving a key updates "not connected" to "AI ready" immediately.
+        if self.on_saved is not None:
+            try:
+                self.on_saved()
+            except Exception:
+                pass
 
     def _test(self):
         cfg = self._collect()
@@ -245,17 +268,24 @@ class SettingsPanel(tk.Frame):
         self.status.configure(text="正在检查更新…", fg=C["sub"])
         panel = self
 
-        def done(info):
+        def done(result):
+            # L4: check() now returns a (info, error) CheckResult. Unpack it here so the
+            # error belongs to THIS request instead of the global updater.last_error,
+            # which a concurrent check could overwrite.
+            if isinstance(result, tuple):
+                info, err = result[0], result[1]
+            else:
+                info, err = result, None
             # Marshal back to the Tk thread. Guarded because the panel can be destroyed
             # (theme switch rebuilds the whole page) before the request returns.
             try:
-                panel.after(0, lambda: panel._show_update_result(info, VERSION))
+                panel.after(0, lambda: panel._show_update_result(info, VERSION, err))
             except (tk.TclError, AttributeError):
                 pass          # widget gone; nothing to update
 
         updater.check_async(VERSION, done)
 
-    def _show_update_result(self, info, current):
+    def _show_update_result(self, info, current, error=None):
         """Report the outcome. `info` is None both for 'up to date' and for 'no answer', so
         distinguish them: an unreachable server must not be reported as 'up to date'."""
         try:
@@ -264,7 +294,7 @@ class SettingsPanel(tk.Frame):
                 self.status.configure(text="发现新版本 %s（点「去下载」打开下载页）" % tag,
                                       fg=C["warn"])
                 self._bind_update_link(info.get("page"))
-            elif updater.last_error is None:
+            elif error is None:
                 self.status.configure(text="已是最新版本（%s）" % current, fg=C["mint"])
             else:
                 self.status.configure(text="检查失败：网络不通或被限流，稍后再试", fg=C["warn"])
@@ -291,16 +321,18 @@ class SettingsPanel(tk.Frame):
 class SettingsWindow:
     """Standalone settings window used by the right-click menu."""
 
-    def __init__(self, root, pet):
+    def __init__(self, root, pet, on_saved=None):
         self.win = tk.Toplevel(root)
         self.win.title("银狼桌宠 · 设置")
         self.win.attributes("-topmost", True)
         self.win.configure(bg=C["card"])
-        self.win.resizable(False, False)
-        self.panel = SettingsPanel(self.win, pet)
+        # M9: allow resize so the Save button is reachable on short/HiDPI screens.
+        self.win.resizable(True, True)
+        self.panel = SettingsPanel(self.win, pet, on_saved=on_saved)
         self.panel.pack(fill="both", expand=True)
         self.win.update_idletasks()
         w, h = 500, 680
+        h = min(h, max(360, self.win.winfo_screenheight() - 100))
         x = self.win.winfo_screenwidth() - w - 80
         y = max(0, (self.win.winfo_screenheight() - h) // 2 - 40)
         self.win.geometry(f"{w}x{h}+{x}+{y}")

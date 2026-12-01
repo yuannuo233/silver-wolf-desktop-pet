@@ -4,7 +4,7 @@ import json, os, sys, urllib.parse, urllib.request
 INTENTS = ["weather", "天气", "气温", "forecast"]
 GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
-TIMEOUT = 12
+TIMEOUT = 25  # M14: 原 12 秒太短，两次联网容易超过引擎 15 秒上限
 
 CITY_COORDS = {
     "北京": (39.9042, 116.4074), "上海": (31.2304, 121.4737),
@@ -18,6 +18,9 @@ CITY_COORDS = {
     "昆明": (25.0389, 102.7183), "哈尔滨": (45.8038, 126.5349),
     "香港": (22.3193, 114.1694), "台北": (25.0330, 121.5654),
 }
+# M14: 城市经纬度查询结果缓存（模块级 dict），避免同一城市重复联网
+_COORD_CACHE = {}
+
 WMO = {0:"晴",1:"大部晴朗",2:"局部多云",3:"阴",45:"雾",48:"雾凇",
        51:"小毛毛雨",53:"毛毛雨",55:"大毛毛雨",56:"冻毛毛雨",57:"强冻毛毛雨",
        61:"小雨",63:"中雨",65:"大雨",66:"冻雨",67:"强冻雨",71:"小雪",73:"中雪",
@@ -32,6 +35,8 @@ def _get_json(url, params):
 
 def _resolve(city):
     key = (city or "").strip()
+    if key in _COORD_CACHE:
+        return _COORD_CACHE[key]
     if key in CITY_COORDS:
         return CITY_COORDS[key][0], CITY_COORDS[key][1], key
     if key.endswith("市") and key[:-1] in CITY_COORDS:
@@ -41,7 +46,9 @@ def _resolve(city):
     results = data.get("results") or []
     if results:
         r = results[0]
-        return float(r["latitude"]), float(r["longitude"]), r.get("name", key)
+        coord = (float(r["latitude"]), float(r["longitude"]), r.get("name", key))
+        _COORD_CACHE[key] = coord  # M14: 缓存联网解析结果
+        return coord
     return None
 
 def _weather(city, lat, lon, days):

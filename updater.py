@@ -30,6 +30,39 @@ USER_AGENT = "SilverWolfPet-UpdateCheck"
 last_error = None
 
 
+class CheckResult(tuple):
+    """(info, error) tuple that still behaves like the old info-only return value.
+
+    Old callers do `if not info: ...` and `info.get("tag")`; new callers unpack
+    `info, err = check(...)`. Supporting both means a settings panel that has not
+    been adapted yet cannot mistake a failed check for a successful one.
+    """
+
+    def __new__(cls, info, error):
+        return super().__new__(cls, (info, error))
+
+    @property
+    def info(self):
+        return self[0]
+
+    @property
+    def error(self):
+        return self[1]
+
+    def __bool__(self):
+        return bool(self[0])
+
+    def get(self, key, default=None):
+        info = self[0]
+        return info.get(key, default) if isinstance(info, dict) else default
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return super().__getitem__(key)
+        info = self[0]
+        return info[key] if isinstance(info, dict) else None
+
+
 def version_tuple(tag):
     """'v0.6.19' -> (0, 6, 19). Leading v and any non-numeric tail are ignored."""
     if not tag:
@@ -126,21 +159,23 @@ def _fetch_via_api(timeout=TIMEOUT):
 
 
 def check(current_version, timeout=TIMEOUT):
-    """One-shot check. Returns the release dict when an update exists, else None.
+    """One-shot check. Returns a (info, error) CheckResult.
 
-    Also sets `last_error`: None means GitHub answered (so None + no error = up to date),
-    a string means the request failed. Without that distinction the UI cannot tell "you are
-    current" from "I could not check".
+    `info` is the release dict when an update exists, else None. `error` is a short
+    message when GitHub could not be reached, else None. The result also behaves like
+    the old info-only value (bool/get/[key]), and `last_error` is still set for old
+    readers, so callers that have not been adapted keep working.
     """
     global last_error
-    last_error = None
     info = fetch_latest(timeout=timeout)
     if not info:
-        last_error = "无法获取版本信息（网络不通、被限流或被拦截）"
-        return None
+        error = "无法获取版本信息（网络不通、被限流或被拦截）"
+        last_error = error
+        return CheckResult(None, error)
+    last_error = None
     if is_newer(info["tag"], current_version):
-        return info
-    return None
+        return CheckResult(info, None)
+    return CheckResult(None, None)
 
 
 def check_async(current_version, callback, timeout=TIMEOUT):

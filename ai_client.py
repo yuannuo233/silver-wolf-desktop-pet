@@ -40,8 +40,11 @@ def chat(
         "max_tokens": 150,    # persona rules keep replies short anyway
         "stream": False,
     }
+    endpoint = base_url.rstrip("/")
+    if not endpoint.endswith("/chat/completions"):
+        endpoint += "/chat/completions"
     req = urllib.request.Request(
-        base_url.rstrip("/") + "/chat/completions",
+        endpoint,
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
@@ -58,9 +61,12 @@ def chat(
         raise AIError(f"连不上接口：{e}")
 
     try:
-        reply = data["choices"][0]["message"]["content"].strip()
+        content = data["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError):
         raise AIError("返回格式不对：" + json.dumps(data, ensure_ascii=False)[:180])
+    if not isinstance(content, str):
+        raise AIError("模型没有返回文字")
+    reply = content.strip()
     if not reply:
         raise AIError("模型返回了空回复，换个模型或再试一次")
     return reply

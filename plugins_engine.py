@@ -24,7 +24,7 @@ import sys
 import uuid
 from pathlib import Path
 
-TIMEOUT_S = 15          # kill a plugin that takes too long
+TIMEOUT_S = 30          # kill a plugin that takes too long (weather can need ~24s)
 HELLO_TIMEOUT_S = 5
 
 
@@ -127,7 +127,7 @@ def _python_exe() -> str:
         found = shutil.which(name)
         if found:
             cands.append(found)
-    # PATH 里没有时，试几个常见安装位置（用户机器不一定把 Python 加进 PATH）
+    # When PATH has nothing, try a few common install locations (Python may not be on PATH).
     local = os.environ.get("LOCALAPPDATA", "")
     if local:
         base = Path(local) / "Programs" / "Python"
@@ -148,6 +148,15 @@ def _python_exe() -> str:
         if _works(c):
             _PY_EXE_CACHE = c
             return c
+
+    # Last resort: a Python runtime shipped beside the exe (runtime/python.exe). Only
+    # reached when the PC has no working installed Python, so machines that already
+    # have one keep using it (their third-party packages stay available).
+    bundled = app_dir() / "runtime" / "python.exe"
+    if bundled.exists() and _works(str(bundled)):
+        _PY_EXE_CACHE = str(bundled)
+        return _PY_EXE_CACHE
+
     _PY_EXE_CACHE = ""
     return ""
 
@@ -173,6 +182,11 @@ def _call(plugin: dict, payload: dict, timeout: int) -> dict:
                     "error": "这台电脑没装 Python，跑不了 .py 插件。装一个 Python 3 并勾选 Add to PATH，或让插件作者提供 exe 版（plugin.json 里写 command）。"}
         argv = [py, str(exe)]
 
+    # H7: in a onefile exe the assets are unpacked under sys._MEIPASS, not beside
+    # the exe. Tell plugins where to look for characters/frames.json.
+    resource_root = getattr(sys, "_MEIPASS", None) or str(app_dir())
+    child_env = {**os.environ, "PYTHONIOENCODING": "utf-8",
+                 "SILVERWOLF_APP_DIR": str(resource_root)}
     try:
         p = subprocess.Popen(
             argv,
@@ -183,7 +197,7 @@ def _call(plugin: dict, payload: dict, timeout: int) -> dict:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            env=child_env,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
     except OSError as e:

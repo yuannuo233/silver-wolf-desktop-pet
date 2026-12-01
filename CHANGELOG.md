@@ -2,6 +2,49 @@
 
 All notable changes will be recorded here. 所有更新都会记录在这里。
 
+## 0.6.35 (2026-12-01) 按 Bug 小本子修 46 项 + 随包 Python runtime
+根据 F:\银狼\Bug小本子.md（另一 Agent 全量通读后的清单）逐条修复 H1-H9 / M1-M17 / L1-L13 / C1-C7：
+- H1 配置旧快照整份覆盖：settings._collect / pet.set_size / _toggle_follow 改为先 config.load() 再只改自己的键，删 _chosen_character
+- H2 插件调用卡主线程：pet._try_plugin / app._demo_plugin 改 threading.Thread + after(0,...) 回主线程
+- H3 键盘钩子关不掉：新增 UnhookWindowsHookEx 卸载函数，关闭功能时真卸载并改说明文案
+- H4 切角色失败定格：reload_character 保存旧 anim/config，失败回滚 + 重建菜单，开头复位 _action_live
+- H5 插件只拿原文：pet._plugin_args 按 id 提取 action/content/emotion/timezone/ocr；各插件同时兼容顶层与 args 字段
+- H6 提醒不定时检查：pet 加 60s 轮询，后台线程问 reminder.check，due_reminders 弹气泡
+- H7 exe 找不到素材：plugins_engine._call 注入 SILVERWOLF_APP_DIR=sys._MEIPASS / app_dir
+- H8 AI content:null 静默死：ai_client 非字符串抛 AIError，_chat_worker except Exception 兜底
+- H9 配置损坏启动崩：config.load 捕获 Exception + 坏文件改 .bak + 非 dict 退默认；save 用 .tmp + os.replace 原子写
+- M1 切主题边角旧色：_build_edge 给 grip/strip 重上色；M2 重建前 stash chat_log 和设置表单再回填
+- M3 滚轮只在空白处：ScrollablePage Enter→bind_all / Leave→unbind_all；M8 切角色按 anim 键重建动作菜单
+- M4 假动作/循环不停：pet-actions ACTIONS 只留真实状态 + 宿主 after 回 idle；M5 关键词收紧（陪陪我/今日总结/打盹）
+- M6 三插件统一读 config.json.character；M7 角色插件去掉单字「选/用」
+- M9 设置窗可缩放 + 限高；M10 提示改「已启用，现在就能用」；M11 bob 可取消；M12 切角色复位 _action_live
+- M13 主窗/桌宠拖出屏幕：标题栏拖动边界 + ensure_on_screen；M14 引擎超时 30s + 天气坐标缓存
+- M15 OCR 默认 chi_sim+eng；M16 clock 内置城市时区/UTC 偏移兜底；M17 FocusIn 判断 event.widget is root
+- L1 无 idle 用首状态顶替；L2 move_to 清 _goto_job；L3 interop 二进制偏移 + 4MiB 滚动
+- L4 updater.check 返回 (info,error) CheckResult 兼容旧调用，settings 显式解包；L5 base_url 端点去重
+- L6 无 Pillow 缺图兜底；L7 各处 wraplength 跟随宽度；L8 气泡随跑动 + 用 char_name
+- L9 先显示后标记 + except 写日志；L10 自定义厂商不清空地址；L11 export_petpack 版本动态读 + 真 LICENSE
+- L12 bat 排除 WindowsApps 假 Python；L13 _foreground_exe 设 ctypes restype
+- C1 删未用导入；C2 清 pet.py 死代码；C3 公开版中文注释改英文；C4 .gitignore 注释；C5 新增 test_config.py
+- 随包 runtime：官方 embeddable Python 3.13.17 放 runtime/，仅系统无 Python 时兜底，老用户行为零变化
+- check_mirror → ALL_EQUIVALENT（13 模块）；unittest → 18 tests OK；插件 E2E 10/10；fulltest 14/14
+- 交接文档更新到 v0.6.35；C6 中文注释镜像翻译落差已在文档中告知用户
+
+## 0.6.34 (2026-12-01) 修保存密钥后状态牌不刷新
+- 现象：设置页填好 base_url / api_key / model 点保存，聊天正常，
+  但主页状态牌仍显示「AI 未接线 · 去设置」
+- 根因：_refresh_status() 只在 show_page('home') 和 attach_pet 时调用，
+  SettingsPanel._save() 保存配置后没有触发重新读取
+- settings.SettingsPanel / SettingsWindow 增加 on_saved 回调；
+  _save() 末尾调用；app 主界面面板与 pet 右键独立设置窗口分别接入
+  app._refresh_status，保存后状态牌即时更新
+- plugins_engine._python_exe 增加最后兜底：exe 旁 runtime/python.exe（发布包自带
+  官方 embeddable Python 3.13.17，约 40MB）。仅在系统无可用 Python 时启用——
+  已装 Python 的用户行为完全不变（优先系统解释器，第三方库不受影响）。
+  11 个插件用 runtime 实测 hello/ask 全通过（screen 缺 mss/Pillow 时按设计降级提示）
+- 验证：Tk 实测保存前「AI 未接线」→ 保存后「AI 就绪 · deepseek-chat」，
+  回调在 pet 上正确挂载；check_mirror → ALL_EQUIVALENT
+
 ## 0.6.33 (2026-11-27) 修插件误认 Windows 商店假 Python
 - plugins_engine._python_exe：Windows 的 App Execution Alias（%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe）
   只是跳转微软商店的占位符，shutil.which 会命中它，导致插件 stderr 报
